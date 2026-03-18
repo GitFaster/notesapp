@@ -1,0 +1,392 @@
+#!/bin/bash
+
+# Advanced Brave Auto-Launch Setup Script
+# - Safe bash options, help/usage, subcommands (install/remove/status/list/logs)
+# - Configurable via env vars, logging with rotation, dry-run support
+# - Robust LaunchAgent with stdout/stderr paths and idempotent behavior
+
+set -euo pipefail
+IFS=$'\n\t'
+
+# =====================
+# Configuration (env-overridable)
+# =====================
+: "${AGENT_LABEL:=com.theappguy.bravelaunch}"
+: "${AGENT_PATH:=$HOME/Library/LaunchAgents/${AGENT_LABEL}.plist}"
+: "${BRAVE_APP:=Brave Browser}"
+: "${INITIAL_DELAY:=15}"       # seconds before launching URLs
+: "${BETWEEN_DELAY:=1}"        # seconds between opening URLs
+: "${POST_LAUNCH_DELAY:=8}"    # seconds before cleanup
+: "${KEEP_APPS:=Finder,Xcode,Brave Browser}" # comma-separated list
+: "${LOG_DIR:=$HOME/Library/Logs/BraveAutoLaunch}" 
+: "${LOG_FILE:=$LOG_DIR/brave_autolaunch.log}"
+: "${MAX_LOG_SIZE:=524288}"
+: "${ROTATIONS:=3}"
+: "${DRY_RUN:=0}"              # 1 to simulate actions
+
+: "${SHOW_WIDGET:=0}"        # 1 to show a zenity-like dialog (uses AppleScript)
+: "${DEBUG:=0}"              # 1 to enable verbose debug/xtrace
+
+# Default URLs to open (comma-separated). Override with env: URLS="https://a,https://b"
+: "${URLS:=https://theappguy.app,http://66.29.133.183:1009/,https://www.youtube.com/watch?v=vO5X0nupDiY&list=RDvO5X0nupDiY&start_radio=1,https://www.instagram.com/,https://www.tiktok.com/,https://github.com/}"
+
+# Optional: Set StartInterval (seconds) to relaunch periodically (0 disables)
+: "${START_INTERVAL:=0}"
+
+# =====================
+# Helpers
+# =====================
+usage() {
+  cat <<USAGE
+Usage: $(basename "$0") [install|remove|status|list|logs] [--dry-run] [--debug] [--widget]
+
+Subcommands:
+  install   Install or update the LaunchAgent (default)
+  remove    Unload and remove the LaunchAgent
+  status    Show launchctl status for the agent
+  list      List loaded launch agents filtered by label
+  logs      Print the log location and tail the log if present
+
+Environment overrides:
+  AGENT_LABEL, AGENT_PATH, BRAVE_APP, INITIAL_DELAY, BETWEEN_DELAY, POST_LAUNCH_DELAY,
+  KEEP_APPS, URLS, LOG_DIR, LOG_FILE, MAX_LOG_SIZE, ROTATIONS, START_INTERVAL, DRY_RUN, SHOW_WIDGET, DEBUG
+
+Examples:
+  URLS="https://apple.com,https://developer.apple.com" $(basename "$0") install
+  DRY_RUN=1 $(basename "$0") install
+  SHOW_WIDGET=1 DEBUG=1 $(basename "$0") install
+USAGE
+}
+
+log_setup() {
+  mkdir -p "$LOG_DIR"
+  : > /dev/null # placeholder
+}
+
+rotate_logs() {
+  local file="$1"
+  local max_size="$2"
+  local rotations="$3"
+
+  if [ -f "$file" ]; then
+    local size
+    size=$(wc -c < "$file" || echo 0)
+    if [ "$size" -ge "$max_size" ]; then
+      for ((i=rotations; i>=1; i--)); do
+        local prev="$file.$i"
+        local next="$file.$((i+1))"
+        if [ -f "$prev" ]; then mv -f "$prev" "$next"; fi
+      done
+      mv -f "$file" "$file.1"
+      : > "$file"
+    fi
+  fi
+}
+
+say() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" | tee -a "$LOG_FILE"; }
+run() {
+  if [ "$DRY_RUN" = "1" ]; then
+    say "DRY-RUN: $*"
+  else
+    say "+ $*"
+    eval "$@"
+  fi
+}
+
+enable_debug() {
+  if [ "$DEBUG" = "1" ]; then
+    export PS4='[${BASH_SOURCE##*/}:${LINENO}] '
+    set -x
+    say "Debug mode enabled"
+  fi
+}
+
+say_debug() {
+  if [ "$DEBUG" = "1" ]; then
+    say "DEBUG: $*"
+  fi
+}
+
+check_brave_installed() {
+  if ! mdfind "kMDItemCFBundleIdentifier == 'com.brave.Browser'" | grep -q ".app$"; then
+    # Fallback: check Applications path
+    if [ ! -d "/Applications/$BRAVE_APP.app" ] && [ ! -d "$HOME/Applications/$BRAVE_APP.app" ]; then
+      say "ERROR: $BRAVE_APP not found. Please install it first." >&2
+      return 1
+    fi
+  fi
+  return 0
+}
+
+split_csv() {
+  # prints each CSV item on a new line (no trimming of spaces)
+  echo "$1" | awk -v RS="," '{print $0}'
+}
+
+plist_header() {
+  cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+ "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+EOF
+}
+
+plist_footer() { echo "</dict>
+</plist>"; }
+
+notify_user() {
+  local title="Brave Auto-Launch"
+  local msg="$1"
+  /usr/bin/osascript -e "display notification \"${msg}\" with title \"${title}\"" >/dev/null 2>&1 || true
+}
+
+zenity_like_dialog() {
+  # Shows a zenity-like dialog using AppleScript. Returns 0 for Continue, 1 for Cancel.
+  local title="Brave Auto-Launch"
+  local message="$1"
+  /usr/bin/osascript <<AS 2>/dev/null
+    set theButtons to {"Cancel", "View Logs", "Continue"}
+    set theDefault to "Continue"
+    display dialog "$message" with title "$title" buttons theButtons default button theDefault
+    set theButton to the button returned of the result
+    if theButton is equal to "View Logs" then
+      do shell script "open -a Console '$LOG_FILE' || open '$LOG_DIR'"
+      return 1
+    else if theButton is equal to "Cancel" then
+      return 2
+    else
+      return 0
+    end if
+AS
+  local code=$?
+  # AppleScript returns 0 on success; we map:
+  # 0 -> Continue, non-zero indicates Cancel/View Logs (we treat as cancel to be safe)
+  if [ $code -eq 0 ]; then return 0; else return 1; fi
+}
+
+# Build the embedded shell that the agent will run
+build_agent_command() {
+  # Use single quotes in cat <<'CMD' to avoid expansion here; expand at runtime
+  cat <<'CMD'
+/bin/bash -lc '
+set -euo pipefail
+IFS=$'\''\n\t'\''
+LOG_DIR="${LOG_DIR}"
+LOG_FILE="${LOG_FILE}"
+MAX_LOG_SIZE="${MAX_LOG_SIZE}"
+ROTATIONS="${ROTATIONS}"
+BRAVE_APP="${BRAVE_APP}"
+INITIAL_DELAY="${INITIAL_DELAY}"
+BETWEEN_DELAY="${BETWEEN_DELAY}"
+POST_LAUNCH_DELAY="${POST_LAUNCH_DELAY}"
+KEEP_APPS_CSV="${KEEP_APPS}"
+URLS_CSV="${URLS}"
+
+mkdir -p "$LOG_DIR"
+rotate() {
+  local f="$1"; local max="$2"; local rots="$3"
+  if [ -f "$f" ]; then
+    local s; s=$(wc -c < "$f" || echo 0)
+    if [ "$s" -ge "$max" ]; then
+      for ((i=rots; i>=1; i--)); do
+        [ -f "$f.$i" ] && mv -f "$f.$i" "$f.$((i+1))"
+      done
+      mv -f "$f" "$f.1"; : > "$f"
+    fi
+  fi
+}
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" | tee -a "$LOG_FILE"; }
+rotate "$LOG_FILE" "$MAX_LOG_SIZE" "$ROTATIONS"
+
+# Optional debug mode (inherited from parent env via plist)
+if [ "${DEBUG:-0}" = "1" ]; then
+  export PS4='[${BASH_SOURCE##*/}:${LINENO}] '
+  set -x
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] Debug mode enabled" | tee -a "$LOG_FILE"
+fi
+
+# Optional GUI dialog (zenity-like)
+if [ "${SHOW_WIDGET:-0}" = "1" ]; then
+  /usr/bin/osascript <<AS 2>/dev/null || exit 0
+    set theButtons to {"Cancel", "View Logs", "Continue"}
+    set theDefault to "Continue"
+    display dialog "About to launch Brave and open configured URLs. Proceed?" with title "Brave Auto-Launch" buttons theButtons default button theDefault
+    set theButton to the button returned of the result
+    if theButton is equal to "View Logs" then
+      do shell script "open -a Console '$LOG_FILE' || open '$LOG_DIR'"
+      return 1
+    else if theButton is equal to "Cancel" then
+      return 2
+    else
+      return 0
+    end if
+AS
+fi
+
+log "🚀 Brave Launch Starting..."
+sleep "$INITIAL_DELAY"
+
+# Launch URLs in Brave
+IFS=',' read -r -a URL_ARR <<< "$URLS_CSV"
+for u in "${URL_ARR[@]}"; do
+  log "Opening: $u"
+  open -a "$BRAVE_APP" "$u" || log "WARN: failed to open $u"
+  sleep "$BETWEEN_DELAY"
+done
+
+sleep "$POST_LAUNCH_DELAY"
+
+# Super clean mode: kill all except keep list
+IFS=',' read -r -a KEEP_ARR <<< "$KEEP_APPS_CSV"
+# Build AppleScript list
+KEEP_AS="{"
+for i in "${!KEEP_ARR[@]}"; do
+  app="${KEEP_ARR[$i]}"
+  esc=${app//\"/\\\"}
+  if [ "$i" -gt 0 ]; then KEEP_AS+=" , "; fi
+  KEEP_AS+="\"$esc\""
+done
+KEEP_AS+="}"
+
+osascript -e "
+  tell application \"System Events\"
+    set keepApps to $KEEP_AS
+    repeat with proc in (name of every application process)
+      if proc is not in keepApps then
+        try
+          do shell script \"killall -9 \\\"\" & proc & \"\\\"\" with administrator privileges
+        end try
+      end if
+    end repeat
+  end tell" || log "WARN: cleanup AppleScript encountered an issue"
+
+log "✨ Brave Launch Complete."
+'
+CMD
+}
+
+create_plist() {
+  local stdout_path="$LOG_FILE"
+  local stderr_path="$LOG_FILE"
+  plist_header
+  cat <<EOF
+  <key>Label</key>
+  <string>${AGENT_LABEL}</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>-c</string>
+    <string>
+$(build_agent_command | sed 's/&/&amp;/g; s/</&lt;/g; s/>/&gt;/g')
+    </string>
+  </array>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>${stdout_path}</string>
+  <key>StandardErrorPath</key>
+  <string>${stderr_path}</string>
+EOF
+  if [ "$START_INTERVAL" -gt 0 ]; then
+    cat <<EOF
+  <key>StartInterval</key>
+  <integer>${START_INTERVAL}</integer>
+EOF
+  fi
+  plist_footer
+}
+
+install_agent() {
+  log_setup
+  rotate_logs "$LOG_FILE" "$MAX_LOG_SIZE" "$ROTATIONS"
+  enable_debug
+  notify_user "Installing LaunchAgent ${AGENT_LABEL}"
+  say "Installing LaunchAgent: $AGENT_LABEL"
+  check_brave_installed || exit 1
+  mkdir -p "$HOME/Library/LaunchAgents"
+
+  # Write plist 
+  create_plist > "$AGENT_PATH"
+  say "Wrote: $AGENT_PATH"
+  say_debug "Plist preview:"; head -n 40 "$AGENT_PATH" | sed 's/^/PLIST: /' | tee -a "$LOG_FILE" >/dev/null
+  # Try unload first (idempotent)
+  if launchctl list | grep -q "${AGENT_LABEL}"; then
+    run "launchctl unload '$AGENT_PATH' || true"
+  fi
+
+  # Load
+  run "launchctl load '$AGENT_PATH'"
+  say "✅ Brave Auto-Launch Installed!"
+  say "Reboot to test, or run: launchctl start ${AGENT_LABEL}"
+}
+
+remove_agent() {
+  notify_user "Removing LaunchAgent ${AGENT_LABEL}"
+  say "Removing LaunchAgent: $AGENT_LABEL"
+  run "launchctl unload '$AGENT_PATH' 2>/dev/null || true"
+  if [ -f "$AGENT_PATH" ]; then
+    run "rm -f '$AGENT_PATH'"
+    say "🗑 Removed $AGENT_PATH"
+  else
+    say "No plist found at $AGENT_PATH"
+  fi
+}
+
+status_agent() {
+  if launchctl list | grep -q "${AGENT_LABEL}"; then
+    say "Status for ${AGENT_LABEL}:"
+    launchctl list | grep "${AGENT_LABEL}" | tee -a "$LOG_FILE" || true
+  else
+    say "${AGENT_LABEL} not loaded."
+  fi
+}
+
+list_agents() {
+  say "Loaded user agents matching '${AGENT_LABEL}':"
+  launchctl list | grep "${AGENT_LABEL}" || true
+}
+
+show_logs() {
+  say "Logs at: $LOG_FILE"
+  if [ -f "$LOG_FILE" ]; then
+    tail -n 200 -F "$LOG_FILE"
+  else
+    say "No logs yet. Trigger the agent or install first."
+  fi
+}
+
+# =====================
+# Parse args
+# =====================
+SUBCMD="install"
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help) usage; exit 0 ;;
+    --dry-run) DRY_RUN=1 ;;
+    --debug) DEBUG=1 ;;
+    --widget|--show-widget) SHOW_WIDGET=1 ;;
+    install|remove|status|list|logs) SUBCMD="$arg" ;;
+    *) echo "Unknown argument: $arg" >&2; usage; exit 2 ;;
+  esac
+done
+
+case "$SUBCMD" in
+  install) install_agent ;;
+  remove)  remove_agent ;;
+  status)  status_agent ;;
+  list)    list_agents ;;
+  logs)    show_logs ;;
+esac
+
+# Friendly footer for manual runs
+if [ "$SUBCMD" = "install" ]; then
+  echo ""
+  echo "To remove later:"
+  echo "$(basename "$0") remove"
+fi
+
